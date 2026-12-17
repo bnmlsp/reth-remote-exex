@@ -7,10 +7,13 @@ use crate::{
         Notification, SubscribeRequest,
     },
 };
-use futures_util::StreamExt;
+use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumHash;
+use eyre::WrapErr;
+use futures_util::{StreamExt, TryStreamExt};
 use reth_exex::{ExExContext, ExExEvent, ExExNotification};
 use reth_node_api::{FullNodeComponents, NodeTypes};
-use reth_provider::{CanonStateNotification, CanonStateSubscriptions};
+use reth_provider::CanonStateSubscriptions;
 use reth_tracing::tracing::{info, trace, warn};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -92,15 +95,61 @@ pub async fn remote_exex<Node: FullNodeComponents<Types: NodeTypes<Primitives = 
 ) -> eyre::Result<()> {
     info!("ExEx started, subscribing to canonical state stream");
     let mut stream = ctx.provider().canonical_state_stream();
-    while let Some(canon_notification) = stream.next().await {
-        if let CanonStateNotification::Commit { new } = &canon_notification {
-            ctx.events.send(ExExEvent::FinishedHeight(new.tip().num_hash()))?;
-        }
-        if notifications.send(Arc::new(ExExNotification::from(canon_notification))).is_err() {
-            trace!("no active gRPC subscribers, notification dropped");
+    let mut exex_notifications = ctx.notifications;
+    let events = ctx.events;
+    let mut exex_stream_open = true;
+
+    loop {
+        tokio::select! {
+            canon_opt = stream.next() => {
+                let Some(canon_notification) = canon_opt else {
+                    info!("ExEx canonical state stream ended");
+                    break;
+                };
+                if notifications.send(Arc::new(ExExNotification::from(canon_notification))).is_err() {
+                    trace!("no active gRPC subscribers, notification dropped");
+                }
+            }
+
+            // Drain ExExManager notifications (without forwarding to gRPC) so the
+            // 1024-item ExExManager buffer never fills up and deadlocks pipeline
+            // ExecutionStage during large unwinds / bulk sync. FinishedHeight is
+            // driven solely from this ordered stream to stay consistent across reorgs
+            // and unwinds.
+            exex_res = exex_notifications.try_next(), if exex_stream_open => {
+                match exex_res.wrap_err("failed to receive ExExManager notification")? {
+                    Some(exex_notification) => {
+                        let finished_height = match &exex_notification {
+                            ExExNotification::ChainCommitted { new } if !new.is_empty() => {
+                                Some(new.tip().num_hash())
+                            }
+                            ExExNotification::ChainReorged { new, .. } if !new.is_empty() => {
+                                Some(new.tip().num_hash())
+                            }
+                            ExExNotification::ChainReorged { old, .. }
+                            | ExExNotification::ChainReverted { old }
+                                if !old.is_empty() && old.first().header().number() > 0 =>
+                            {
+                                let first = old.first().header();
+                                Some(BlockNumHash::new(first.number() - 1, first.parent_hash()))
+                            }
+                            _ => None,
+                        };
+                        if let Some(tip) = finished_height {
+                            events
+                                .send(ExExEvent::FinishedHeight(tip))
+                                .wrap_err("failed to send FinishedHeight event")?;
+                        }
+                    }
+                    None => {
+                        info!("ExEx manager notification stream ended");
+                        exex_stream_open = false;
+                    }
+                }
+            }
         }
     }
-    info!("ExEx canonical state stream ended");
+
     Ok(())
 }
 
